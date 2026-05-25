@@ -382,7 +382,7 @@
 /*  EVDEV OVERVIEW  */
 
 #extension-buttoninput-overview h1{
-	font-size:250%;
+	font-size:3rem;
 	font-weight:bold;
 }
 
@@ -403,7 +403,10 @@
 
 #extension-buttoninput-overview > ul{
 	margin:10rem 0;
-	border-left:1px solid rgba(255,255,255,.05);
+	/*border-left:1px solid rgba(255,255,255,.05);*/
+	background: rgba(0, 0, 0, .15);
+    padding: 2rem;
+	border-radius: 1rem;
 }
 
 

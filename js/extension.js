@@ -407,7 +407,28 @@
 
 	}
 	
-	
+	hide() {
+		try{
+			setTimeout(() => {
+				const menu_item_el = document.getElementById('extension-voco-menu-item');
+				if(menu_item_el){
+					if(menu_item_el.classList.contains('selected') == false){
+						this.view.innerHTML = "";
+					}
+					else{
+						console.log("voco: hide: not clearing voco HTML");
+					}
+				}
+				else{
+					console.error("voco: hide: voco_menu_item_el not found");
+				}
+			},5000);
+			
+		}
+		catch(err){
+			console.error("Voco: caught error in hide: ", err);
+		}
+	}
 	
 	
 	
