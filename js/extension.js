@@ -18,6 +18,8 @@
 		
 		this.update_countdown = 0;
 		this.received_poll = true;
+		this.poller = null;
+		this.last_poll_input_data = null;
 		this.busy_getting_input_data = false;
 		
 		this.jwt = localStorage.getItem('jwt');
@@ -75,35 +77,47 @@
 			})
 		}
 		
-		content_el.poller = setTimeout(() => {
+		// Poll the backend every 3 seconds. The poller re-arms itself so
+		// polling is continuous (the previous one-shot setTimeout only
+		// fired once). Any previous poller is cleared first so repeated
+		// show() calls do not stack poll loops.
+		if(this.poller){
+			clearTimeout(this.poller);
+			this.poller = null;
+		}
+		const poll = () => {
+			this.poller = setTimeout(poll, 3000);
 			if(this.update_countdown == 0){
 				if(this.received_poll){
 					this.received_poll = false;
-	    	        window.API.postJson(
-	    	          `/extensions/${this.id}/api/ajax`,
-	                    {'action':'poll'}
-
-	    	        ).then((body) => {
+					window.API.postJson(
+						`/extensions/${this.id}/api/ajax`,
+						{'action':'poll'}
+					).then((body) => {
 						this.received_poll = true;
-						if(typeof body.input_data != 'undefined'){
-							//console.log("buttoninput: poll: received updated device data: ", body.input_data);
-							this.handle_input_data(body.input_data);
+						if(this.persistent_data == null && typeof body.persistent_data != 'undefined' && body.persistent_data != null){
+							this.persistent_data = body.persistent_data;
 						}
-					
-	    	        }).catch((err) => {
+						if(typeof body.input_data != 'undefined'){
+							// Only re-render the overview when the data actually
+							// changed, so continuous polling does not interfere
+							// with open dropdowns or sliders.
+							const input_data_str = JSON.stringify(body.input_data);
+							if(input_data_str != this.last_poll_input_data){
+								this.last_poll_input_data = input_data_str;
+								this.handle_input_data(body.input_data);
+							}
+						}
+					}).catch((err) => {
 						if(this.debug){
 							console.error("button input debug: caught error doing poll: ", err);
 						}
 						this.received_poll = true;
-	    	        });	
-						
-						
+					});
 				}
-				
 			}
-			
-			
-		},3000);
+		};
+		poll();
 		
 		
 		/*
@@ -408,25 +422,28 @@
 	}
 	
 	hide() {
+		if(this.poller){
+			clearTimeout(this.poller);
+			this.poller = null;
+		}
+		this.update_countdown = 0;
 		try{
 			setTimeout(() => {
-				const menu_item_el = document.getElementById('extension-voco-menu-item');
+				const menu_item_el = document.getElementById('extension-buttoninput-menu-item');
 				if(menu_item_el){
 					if(menu_item_el.classList.contains('selected') == false){
 						this.view.innerHTML = "";
 					}
-					else{
-						console.log("voco: hide: not clearing voco HTML");
-					}
+
 				}
 				else{
-					console.error("voco: hide: voco_menu_item_el not found");
+					console.error("button input: hide: menu item not found");
 				}
 			},5000);
 			
 		}
 		catch(err){
-			console.error("Voco: caught error in hide: ", err);
+			console.error("button input: caught error in hide: ", err);
 		}
 	}
 	
@@ -446,6 +463,9 @@
 				}
 
 	        ).then((body) => {
+	        if(typeof body.debug == 'boolean'){
+	        	this.debug = body.debug;
+	        }
 	        	//console.log("get_input_data response: ", body);
 			
 				if(typeof body.persistent_data != 'undefined' && body.persistent_data != null){
@@ -490,11 +510,15 @@
 				*/
 				this.busy_getting_input_data = false;
 			
-				/*
-				setTimeout(() => {
-					this.get_input_data()
-				},3000);
-				*/
+				// Keep trying while scanning
+				if(this.update_countdown > 0){
+					setTimeout(() => {
+						if(this.update_countdown > 0){
+							this.update_countdown--;
+							this.get_input_data();
+						}
+					},3000);
+				}
 	        });	
 		}
   		

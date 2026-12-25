@@ -62,7 +62,7 @@ class ButtonInputAdapter(Adapter):
         Adapter.__init__(self, self.addon_name, self.addon_name, verbose=verbose)
 
         # set up some variables
-        self.DEBUG = True
+        self.DEBUG = False
         self.running = True
         self.auto_detect_new_devices = True
         
@@ -72,6 +72,7 @@ class ButtonInputAdapter(Adapter):
         self.input_data = {} # holds data that can be sent to the front-end
         
         self.rate_limit = 0.1        
+        self.pending_axis_updates = set() # axis values that still have to be sent because of the rate limit
         
         self.last_time_rescanned = 0
         
@@ -87,13 +88,14 @@ class ButtonInputAdapter(Adapter):
         # Create the data directory if it doesn't exist yet
         if not os.path.isdir(self.data_path):
             print("making missing data directory")
-            os.mkdir(self.data_path)
+            os.makedirs(self.data_path, exist_ok=True)
         
         #if sys.platform == 'darwin':
         #    print("running on a Mac")
 			
             
         self.asyncio_loop = None
+        self.device_tasks = {}
 		
         self.devices = {}
         self.devices_list_changed = False
@@ -213,11 +215,14 @@ class ButtonInputAdapter(Adapter):
                 
                 for device_path in removed:
                     if str(device_path) in self.input_data.keys():
+                        task = self.device_tasks.pop(str(device_path), None)
+                        if task is not None:
+                            task.cancel()
                         if self.DEBUG:
                             print("A device disconnected: ", str(device_path))
                         
-                        if 'nice_name' in self.input_data[device.path]:
-                            thingy = self.get_device(str(self.input_data[device.path]['nice_name']))
+                        if 'nice_name' in self.input_data[str(device_path)]:
+                            thingy = self.get_device(str(self.input_data[str(device_path)]['nice_name']))
                             if thingy:
                                 if self.DEBUG:
                                     print("- setting thing to disconnected")
@@ -312,8 +317,10 @@ class ButtonInputAdapter(Adapter):
                             #            thingy.connected_notify(True)
         
                             #asyncio.ensure_future(self.print_events(device))
-                            event_loop = asyncio.get_event_loop()
-                            asyncio.run_coroutine_threadsafe(self.print_events(device), event_loop)
+                            event_loop = self.asyncio_loop or asyncio.get_event_loop()
+                            self.device_tasks[str(device.path)] = asyncio.run_coroutine_threadsafe(
+                                self.print_events(device), event_loop
+                            )
                             if self.DEBUG:
                                 print("added new coroutine to asyncio loop")
                                 
@@ -428,15 +435,22 @@ class ButtonInputAdapter(Adapter):
                 
                 # delete all things first
                 
-                for nice_name in self.devices.keys():
-                    print("generate things: old device name: ", nice_name)
-                    self.devices[nice_name].connected = False
-                    self.devices[nice_name].connected_notify(True)
+                connected_nice_names = [details['nice_name'] for details in list(self.input_data.values()) if 'nice_name' in details]
+
+                # Things for which there are no longer any settings will not be re-created
+                for nice_name in list(self.devices.keys()):
+                    if not any(details.get('enabled', True) != False for details in self.persistent_data['things'].get(nice_name, {}).values()):
+                        self.devices[nice_name].connected = False
+                        self.devices[nice_name].connected_notify(False)
                     
                 self.devices = {}
                 
                 for nice_name, props in self.persistent_data['things'].items():
                 
+                    # Skip buttons that were deselected by the user
+                    props = {prop_key: details for prop_key, details in props.items() if details.get('enabled', True) != False}
+                    if len(props) == 0:
+                        continue
                     try:
                         # Create the device object
                         #if nice_name in self.devices[nice_name]:
@@ -452,8 +466,9 @@ class ButtonInputAdapter(Adapter):
                             if self.DEBUG:
                                 print("DEBUG: buttoninput_device created: " + str(nice_name))
                 
-                            self.devices[nice_name].connected = True
-                            self.devices[nice_name].connected_notify(True)
+                            # Only show the thing as connected if the device is actually plugged in
+                            self.devices[nice_name].connected = nice_name in connected_nice_names
+                            self.devices[nice_name].connected_notify(self.devices[nice_name].connected)
                     
                     except Exception as ex:
                         if self.DEBUG:
@@ -493,8 +508,9 @@ class ButtonInputAdapter(Adapter):
                     finally:
                         if self.DEBUG:
                             print("run_asyncio_forever: finally: asyncio loop exited")
-                        self.asyncio_loop.run_until_complete(loop.shutdown_asyncgens())
+                        self.asyncio_loop.run_until_complete(self.asyncio_loop.shutdown_asyncgens())
                         self.asyncio_loop.close()
+                        self.asyncio_loop = None
                     
                     #run_until_complete(task)
                     if self.DEBUG:
@@ -514,7 +530,6 @@ class ButtonInputAdapter(Adapter):
     #
 
 
-    # NO LONGER USED
     def scan_devices(self):
         if self.DEBUG:
             print("\n0_0_0_0_\nin scan_devices")
@@ -522,53 +537,21 @@ class ButtonInputAdapter(Adapter):
         #print("raw scan_devices_response: " + str(scan_devices_response))
         
         
-        if self.DEBUG:
-            print("scan_devices is BLOCKED")
-        return
-        
-        
         if self.last_time_rescanned > (time.time() - 1):
             if self.DEBUG:
                 print("not running scan_devices again, as it was very recently run")
-            return
-        
+            return False
+
+        self.last_time_rescanned = time.time()
         evdev_devices_list = evdev.list_devices()
         if self.DEBUG:
             print("evdev_devices_list: ", json.dumps(evdev_devices_list,indent=4))
             print("")
+        for task in getattr(self, 'device_tasks', {}).values():
+            task.cancel()
+        self.device_tasks = {}
         self.inputs = []
         self.input_data = {}
-        
-        try:
-            if self.asyncio_loop:
-                try:
-                   # for task in asyncio.Task.all_tasks():
-                    for task in asyncio.all_tasks():
-                        if self.DEBUG:
-                            print("cancelling asyncio task")
-                        task.cancel()
-                except Exception as ex:
-                    if self.DEBUG:
-                        print("scan_devices: failed to stop asyncio tasks first: ", ex)
-                    
-                if self.DEBUG:
-                    print('scan_devices: stopping asyncio loop')
-                try:
-                    self.asyncio_loop.stop()
-                    if self.DEBUG:
-                        print("scan_devices: closed old loop")
-                except Exception as ex:
-                    if self.DEBUG:
-                        print("scan_devices: failed to stop loop: " + str(ex))
-                        
-                
-                self.asyncio_loop = None
-                    
-        except Exception as ex:
-            if self.DEBUG:
-                print("caught error stopping asyncio loop: " + str(ex))
-        
-        
         
         if self.asyncio_loop == None:
             if self.DEBUG:
@@ -636,7 +619,10 @@ class ButtonInputAdapter(Adapter):
         
                 self.input_data[ str(device.path) ] = {'index':event_index, 'has_buttons':False, 'input_data':[], 'path':str(device.path), 'nice_name':'buttoninput_' + str(device.name).replace(' ','_'), 'phys': str(device.phys) ,'capabilities': clean_caps ,'capabilities_raw': str(device.capabilities(verbose=False))}
         
-                asyncio.ensure_future(self.print_events(device))
+                loop = self.asyncio_loop
+                self.device_tasks[str(device.path)] = asyncio.run_coroutine_threadsafe(
+                    self.print_events(device), loop
+                )
             
                 
                 
@@ -662,8 +648,7 @@ class ButtonInputAdapter(Adapter):
             
             event_index += 1
         
-        if len(self.inputs):
-            self.generate_things()
+        self.generate_things()
             
             
             
@@ -671,7 +656,7 @@ class ButtonInputAdapter(Adapter):
         
         
         
-        return
+        return True
         
             
    
@@ -681,6 +666,27 @@ class ButtonInputAdapter(Adapter):
     
             
          
+    # Tell the controller about the current value of an axis
+    def update_axis_property(self, device_path, abs_code):
+        try:
+            device_details = self.input_data[device_path]
+            thingy = self.get_device(str(device_details['nice_name']))
+            if thingy:
+                propy = thingy.find_property(abs_code)
+                if propy:
+                    propy.set_cached_value_and_notify(int(device_details['capabilities']['EV_ABS']['children'][abs_code]['value']))
+        except Exception as ex:
+            if self.DEBUG:
+                print("caught error in update_axis_property: " + str(ex))
+
+
+    def send_pending_axis_update(self, device_path, abs_code):
+        self.pending_axis_updates.discard((device_path, abs_code))
+        try:
+            self.input_data[device_path]['capabilities']['EV_ABS']['children'][abs_code]['last_time'] = time.time()
+        except KeyError:
+            return # the device was disconnected in the meantime
+        self.update_axis_property(device_path, abs_code)
     async def print_events(self,device):
         #print("in print_events. device: ", device)
         #print("device dir: ", dir(device))
@@ -689,7 +695,11 @@ class ButtonInputAdapter(Adapter):
         try:
             async for event in device.async_read_loop():
                 
-                event_category = str(evdev.categorize(event))
+                try:
+                    event_category = str(evdev.categorize(event))
+                except KeyError:
+                    # An unknown button or axis code. Ignore it, but keep listening to the device.
+                    continue
             
                 #print("event_category: " + str(event_category))
                 
@@ -761,51 +771,20 @@ class ButtonInputAdapter(Adapter):
                             if 'EV_ABS' in self.input_data[device.path]['capabilities'] and 'children' in self.input_data[device.path]['capabilities']['EV_ABS'] and abs_code in self.input_data[device.path]['capabilities']['EV_ABS']['children']:
                                 #print("BINGO, found abs_code in capabilities: " + str(abs_code))
                             
-                                if 'last_time' in self.input_data[device.path]['capabilities']['EV_ABS']['children'][abs_code]:
-                                    if (self.input_data[device.path]['capabilities']['EV_ABS']['children'][abs_code]['last_time'] < time.time() - self.rate_limit) or ('max' in self.input_data[device.path]['capabilities']['EV_ABS']['children'][abs_code].keys() and self.input_data[device.path]['capabilities']['EV_ABS']['children'][abs_code]['max'] == 1):
-                                        self.input_data[device.path]['capabilities']['EV_ABS']['children'][abs_code]['last_time'] = time.time()
-                                        
-                                        #print(device.path, evdev.categorize(event), sep=': ')
-                                        #print("event: " + str(event))
-                                        
-                                        if 'nice_name' in self.input_data[device.path]: # and self.input_data[device.path]['nice_name'] in self.devices.keys():
-                                            
-                                            #print("thing mismatch? ", device.path, str(self.input_data[device.path]['nice_name']))
-                                            
-                                            thingy = self.get_device(str(self.input_data[device.path]['nice_name']))
-                                            #print("thingy: ", thingy)
-                                            
-                                            if not thingy:
-                                                
-                                                #print("No thing")
-                                                pass
-                                            elif thingy != None:
-                                                
-                                                #properties_dict = thingy.get_property_descriptions()
-                                                #print("in this properties_dict: ", properties_dict.keys())
-                                                #print("V: " + str(event.value))
-                                                
-                                                propy = thingy.find_property(abs_code)
-                                                if propy:
-                                                    #print("found ABS property too")
-                                                    if propy.set_cached_value_and_notify(int(event.value)):
-                                                        pass
-                                                        #print("OK, value set to: " + str(event.value))
-                                                    else:
-                                                        pass
-                                                        #print("FAILED TO SET ABS VALUE: " + str(event.value))
-                                                #else:
-                                                #    print("DID NOT FIND ABS PROP IN THING: ", abs_code)
-                                                    
-                                                
-                                                 
-                                    #else:
-                                    #    print("   too soon for: " + str(abs_code))       
-                                            
-                                else:
-                                    self.input_data[device.path]['capabilities']['EV_ABS']['children'][abs_code]['last_time'] = time.time()
-                                
-                                self.input_data[device.path]['capabilities']['EV_ABS']['children'][abs_code]['value'] = int(event.value)
+                                axis_details = self.input_data[device.path]['capabilities']['EV_ABS']['children'][abs_code]
+                                axis_details['value'] = int(event.value)
+
+                                now_stamp = time.time()
+                                time_to_wait = min(self.rate_limit, axis_details.get('last_time', 0) + self.rate_limit - now_stamp)
+
+                                if time_to_wait <= 0 or axis_details.get('max') == 1:
+                                    axis_details['last_time'] = now_stamp
+                                    self.update_axis_property(device.path, abs_code)
+
+                                elif (device.path, abs_code) not in self.pending_axis_updates:
+                                    # Too soon since the last update. Send the most recent value a little later, so that the final position is never lost.
+                                    self.pending_axis_updates.add((device.path, abs_code))
+                                    asyncio.get_running_loop().call_later(time_to_wait, self.send_pending_axis_update, device.path, abs_code)
                                 
                                 
                         
@@ -907,7 +886,7 @@ class ButtonInputAdapter(Adapter):
                                                     latching = 0
                                                     
                                                     try:
-                                                        if bool(event.value) and self.persistent_data['things'] and str(self.input_data[device.path]['nice_name']) in self.persistent_data['things'] and short_code in self.persistent_data['things'][str(self.input_data[device.path]['nice_name'])]:
+                                                        if event.value == 1 and self.persistent_data['things'] and str(self.input_data[device.path]['nice_name']) in self.persistent_data['things'] and short_code in self.persistent_data['things'][str(self.input_data[device.path]['nice_name'])]:
                                                             thing_settings = self.persistent_data['things'][str(self.input_data[device.path]['nice_name'])][short_code]
                                                             #print("persistent data property settings. latching?: ", thing_settings)
                                                             if thing_settings and 'enabled' in thing_settings and thing_settings['enabled'] == True:
@@ -915,7 +894,8 @@ class ButtonInputAdapter(Adapter):
                                                                 
                                                                 # TODO: check if this button is the opposite for any other properties
                                                                 for prop_key,details in self.persistent_data['things'][str(self.input_data[device.path]['nice_name'])].items():
-                                                                    print("SEARCHING FOR OPPOSITE MENTION: ", prop_key, " =?= ",short_code, details)
+                                                                    if self.DEBUG:
+                                                                        print("SEARCHING FOR OPPOSITE MENTION: ", prop_key, " =?= ",short_code, details)
                                                                     
                                                                     if 'opposite' in details and details['opposite'] == short_code:
                                                                         if self.DEBUG:
@@ -1067,7 +1047,7 @@ class ButtonInputAdapter(Adapter):
                         if self.DEBUG:
                             print("setting thing to disconnected")
                         thingy.connected = False
-                        thingy.connected_notify(True)
+                        thingy.connected_notify(False)
                 
                     del self.input_data[ str(device.path) ]
                     
@@ -1098,6 +1078,11 @@ class ButtonInputAdapter(Adapter):
             """
         
 
+        finally:
+            # Also reached when the task is cancelled because of a rescan or shutdown
+            device.close()
+
+
     def unload(self):
         """ Happens when the user addon / system is shut down."""
         if self.DEBUG:
@@ -1121,14 +1106,17 @@ class ButtonInputAdapter(Adapter):
                 print("unload: error setting things to disconnected: " + str(ex))
         
         try:
-            for task in asyncio.Task.all_tasks():
+            for task in self.device_tasks.values():
                 task.cancel()
+            self.device_tasks.clear()
         except Exception as ex:
             if self.DEBUG:
                 print("caught error cancelling asyncio tasks: " + str(ex))
             
         try:
-            self.asyncio_loop.close()
+            # The event loop runs in another thread, which will close the loop after it has stopped
+            if self.asyncio_loop:
+                self.asyncio_loop.call_soon_threadsafe(self.asyncio_loop.stop)
         except Exception as ex:
             if self.DEBUG:
                 print("caught error closing event loop: " + str(ex))
@@ -1158,27 +1146,19 @@ class ButtonInputAdapter(Adapter):
             print("Saving to persistence data store")
 
         try:
-            if not os.path.isfile(self.persistence_file_path):
-                open(self.persistence_file_path, 'a').close()
-                if self.DEBUG:
-                    print("Created an empty persistence file")
-            else:
-                if self.DEBUG:
-                    print("Persistence file existed. Will try to save to it.")
+            if self.DEBUG:
+                print("DEBUG: saving: " + str(self.persistent_data))
 
-            with open(self.persistence_file_path) as f:
-                if self.DEBUG:
-                    print("DEBUG: saving: " + str(self.persistent_data))
-                try:
-                    json.dump( self.persistent_data, open( self.persistence_file_path, 'w+' ) )
-                except Exception as ex:
-                    print("Error saving to persistence file: " + str(ex))
-                return True
+            # Write to a temporary file first, so that a crash can never leave behind a half-written file
+            temporary_file_path = self.persistence_file_path + '.tmp'
+            with open(temporary_file_path, 'w') as f:
+                json.dump(self.persistent_data, f)
+            os.replace(temporary_file_path, self.persistence_file_path)
+            return True
             #self.previous_persistent_data = self.persistent_data.copy()
 
         except Exception as ex:
-            if self.DEBUG:
-                print("Error: could not store data in persistent store: " + str(ex) )
+            print("Error: could not store data in persistent store: " + str(ex) )
         
         return False
 
@@ -1336,7 +1316,8 @@ class ButtonInputDevice(Device):
                                     initial_value)
                     return self.properties[prop_key + "_latch"]
             
-        print("device: add_latch_property: --LATCHING: ", latching)
+        if self.DEBUG:
+            print("device: add_latch_property: --LATCHING: ", latching)
         
         
         return None
@@ -1533,23 +1514,20 @@ class ButtonInputAPIHandler(APIHandler):
                         
                         state = True
                         
-                        if self.adapter.devices_list_changed:
-                            return APIResponse(
-                              status=200,
-                              content_type='application/json',
-                              content=json.dumps({
-                                      'state':state, 
-                                      'input_data':self.adapter.input_data, 
-                                      'persistent_data':self.adapter.persistent_data,
-                                      'debug': self.adapter.DEBUG
-                                  }),
-                            )
-                        else:
-                            return APIResponse(
-                              status=200,
-                              content_type='application/json',
-                              content=json.dumps({'state':state}),
-                            )
+                        # Always send input_data with poll responses so the
+                        # front-end can refresh the overview. The
+                        # devices_list_changed flag is stale (it is set but never
+                        # reset), so it is no longer used to gate the response.
+                        return APIResponse(
+                          status=200,
+                          content_type='application/json',
+                          content=json.dumps({
+                                  'state':state, 
+                                  'input_data':self.adapter.input_data, 
+                                  'persistent_data':self.adapter.persistent_data,
+                                  'debug': self.adapter.DEBUG
+                              }),
+                        )
                         
                         
                         
@@ -1631,8 +1609,10 @@ class ButtonInputAPIHandler(APIHandler):
                         state = False
                         
                         try:
-                            self.adapter.scan_devices()
-                            state = True
+                            # scan_devices() returns False while it is
+                            # deliberately blocked, so state now honestly
+                            # reflects whether a scan actually ran.
+                            state = bool(self.adapter.scan_devices())
                         except Exception as ex:
                             if self.DEBUG:
                                 print("caught error calling scan_devices: " + str(ex))
